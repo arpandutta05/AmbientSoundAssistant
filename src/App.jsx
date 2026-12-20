@@ -1,695 +1,301 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react'
-import { Button } from './components/ui/Button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/Card'
-import { Slider } from './components/ui/Slider'
-import { Badge } from './components/ui/Badge'
-import { Alert, AlertDescription } from './components/ui/Alert'
-import { Switch } from './components/ui/Switch'
-import { Separator } from './components/ui/Separator'
-import { 
-  Mic, 
-  MicOff, 
-  Volume2, 
-  VolumeX, 
-  Headphones, 
-  AlertCircle, 
-  Play, 
-  Pause, 
-  Sun, 
-  Moon, 
-  Info, 
-  Zap, 
-  Shield, 
-  Waves, 
-  Filter, 
-  Volume1 
-} from './components/icons/Icons'
-import './App.css'
-
-const AudioLevelDisplay = React.memo(({ audioLevel, isDarkMode }) => {
-  return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between">
-        <span className="text-sm font-medium flex items-center gap-2">
-          <Waves className="w-4 h-4" />
-          Audio Level
-        </span>
-        <Badge variant="outline">{audioLevel}%</Badge>
-      </div>
-      <div className={`w-full h-4 rounded-full ${isDarkMode ? 'bg-gray-800' : 'bg-gray-200'}`}>
-        <div 
-          className="h-4 bg-gradient-to-r from-green-500 to-blue-500 rounded-full transition-all duration-100"
-          style={{ width: `${audioLevel}%` }}
-        />
-      </div>
-    </div>
-  )
-})
-
-function App() {
-  const [isDarkMode, setIsDarkMode] = useState(true)
-  const [isActive, setIsActive] = useState(false)
-  const [micGain, setMicGain] = useState([80])
-  const [outputVolume, setOutputVolume] = useState([60])
-  const [audioLevel, setAudioLevel] = useState(0)
-  const [error, setError] = useState(null)
-  const [isSupported, setIsSupported] = useState(true)
-  const [echoCancel, setEchoCancel] = useState(true)
-  const [noiseSuppress, setNoiseSuppress] = useState(true)
-  const [autoGainControl, setAutoGainControl] = useState(false)
-  const [latencyMode, setLatencyMode] = useState('interactive')
-
-  // Audio processing refs
-  const audioContextRef = useRef(null)
-  const streamRef = useRef(null)
-  const sourceNodeRef = useRef(null)
-  const gainNodeRef = useRef(null)
-  const outputGainRef = useRef(null)
-  const analyserRef = useRef(null)
-  const compressorRef = useRef(null)
-  const filterRef = useRef(null)
-  const animationFrameRef = useRef(null)
-
-  // Define cleanup function first
-  const cleanup = useCallback(() => {
-    if (animationFrameRef.current) {
-      cancelAnimationFrame(animationFrameRef.current)
-      animationFrameRef.current = null
-    }
-    
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(track => track.stop())
-      streamRef.current = null
-    }
-    
-    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
-      audioContextRef.current.close()
-      audioContextRef.current = null
-    }
-    
-    // Clear all references
-    sourceNodeRef.current = null
-    gainNodeRef.current = null
-    outputGainRef.current = null
-    analyserRef.current = null
-    compressorRef.current = null
-    filterRef.current = null
-  }, [])
-
-  const updateAudioLevel = useCallback(() => {
-    if (!analyserRef.current) return
-
-    const dataArray = new Uint8Array(analyserRef.current.frequencyBinCount)
-    analyserRef.current.getByteTimeDomainData(dataArray)
-    
-    // Calculate RMS for more accurate level detection
-    let sum = 0
-    for (let i = 0; i < dataArray.length; i++) {
-      const sample = (dataArray[i] - 128) / 128
-      sum += sample * sample
-    }
-    const rms = Math.sqrt(sum / dataArray.length)
-    const level = Math.round(rms * 100 * 3) // Amplify for better visibility
-    
-    setAudioLevel(Math.min(100, level))
-    animationFrameRef.current = requestAnimationFrame(updateAudioLevel)
-  }, [])
-
-  const createOptimizedAudioChain = useCallback(async (stream) => {
-    // Create audio context with optimal settings for low latency
-    const audioContext = new (window.AudioContext || window.webkitAudioContext)({
-      latencyHint: latencyMode,
-      sampleRate: 44100
-    })
-
-    // Resume context if needed
-    if (audioContext.state === 'suspended') {
-      await audioContext.resume()
-    }
-
-    // Create source with minimal processing delay
-    const source = audioContext.createMediaStreamSource(stream)
-    
-    // Create processing nodes
-    const inputGain = audioContext.createGain()
-    const compressor = audioContext.createDynamicsCompressor()
-    const filter = audioContext.createBiquadFilter()
-    const outputGain = audioContext.createGain()
-    const analyser = audioContext.createAnalyser()
-
-    // Configure compressor for better audio quality
-    compressor.threshold.value = -24
-    compressor.knee.value = 30
-    compressor.ratio.value = 12
-    compressor.attack.value = 0.003
-    compressor.release.value = 0.25
-
-    // Configure filter for noise reduction
-    filter.type = 'highpass'
-    filter.frequency.value = noiseSuppress ? 200 : 80
-    filter.Q.value = 1
-
-    // Configure analyser for real-time feedback
-    analyser.fftSize = 512
-    analyser.smoothingTimeConstant = 0.3
-
-    // Connect audio chain: source -> inputGain -> compressor -> filter -> analyser -> outputGain -> destination
-    source.connect(inputGain)
-    inputGain.connect(compressor)
-    compressor.connect(filter)
-    filter.connect(analyser)
-    analyser.connect(outputGain)
-    outputGain.connect(audioContext.destination)
-
-    // Set initial values
-    inputGain.gain.value = micGain[0] / 100
-    outputGain.gain.value = outputVolume[0] / 100
-
-    // Store references
-    audioContextRef.current = audioContext
-    sourceNodeRef.current = source
-    gainNodeRef.current = inputGain
-    outputGainRef.current = outputGain
-    analyserRef.current = analyser
-    compressorRef.current = compressor
-    filterRef.current = filter
-
-    return { audioContext, source, inputGain, outputGain, analyser }
-  }, [latencyMode, noiseSuppress, micGain, outputVolume])
-
-  const startAmbientSound = useCallback(async () => {
+﻿import { currentPage, Navigation, Sections, PortfolioBadge } from "./Sections";
+import { useRef, useState, useEffect } from "react";
+import {
+  Headphones,
+  Sun,
+  Moon,
+  Mic,
+  VolumeX,
+  ChevronDown,
+  Volume2,
+  SlidersHorizontal,
+  Shield,
+  AudioLines,
+  Volume1,
+  Play,
+  Square,
+} from "lucide-react";
+import { Engine } from "./audio/Engine";
+import { defaults, supported } from "./audio/settings";
+import "./App.css";
+const sliders = [
+  ["gain", Mic, "Microphone Gain"],
+  ["volume", Volume2, "Output Volume"],
+];
+const options = [
+  [
+    "echoCancellation",
+    Shield,
+    "Echo Cancellation",
+    "Reduce sound leaking back into the microphone.",
+  ],
+  [
+    "noiseSuppression",
+    AudioLines,
+    "Noise Suppression",
+    "Soften steady background noise and hum.",
+  ],
+  [
+    "autoGainControl",
+    Volume1,
+    "Auto Gain Control",
+    "Adjust microphone levels automatically.",
+  ],
+];
+export default function App() {
+  const ref = useRef();
+  if (!ref.current) ref.current = new Engine();
+  const engine = ref.current;
+  const [s, save] = useState(defaults);
+  const [{ state, message }, report] = useState({ state: "off" });
+  const [light, setLight] = useState(() => {
     try {
-      setError(null)
-      
-      // Request microphone with optimized settings for low latency
-      const constraints = {
-        audio: {
-          echoCancellation: echoCancel,
-          noiseSuppression: noiseSuppress,
-          autoGainControl: autoGainControl,
-          sampleRate: 44100,
-          sampleSize: 16,
-          channelCount: 1,
-          latency: 0.01, // Request 10ms latency
-          volume: 1.0
-        }
-      }
-
-      const stream = await navigator.mediaDevices.getUserMedia(constraints)
-      streamRef.current = stream
-
-      // Create optimized audio processing chain
-      await createOptimizedAudioChain(stream)
-      
-      setIsActive(true)
-      updateAudioLevel()
-
-      // Update media session
-      if ('mediaSession' in navigator) {
-        navigator.mediaSession.playbackState = 'playing'
-      }
-      
-    } catch (err) {
-      console.error('Microphone access error:', err)
-      let errorMessage = 'Microphone access failed. '
-      
-      switch (err.name) {
-        case 'NotAllowedError':
-          errorMessage += 'Please allow microphone access in your browser settings.'
-          break
-        case 'NotFoundError':
-          errorMessage += 'No microphone detected. Please connect a microphone.'
-          break
-        case 'NotReadableError':
-          errorMessage += 'Microphone is being used by another application.'
-          break
-        default:
-          errorMessage += 'Please check your audio settings and try again.'
-      }
-      
-      setError(errorMessage)
+      return localStorage.getItem("theme") === "light";
+    } catch {
+      return false;
     }
-  }, [autoGainControl, echoCancel, noiseSuppress, createOptimizedAudioChain, updateAudioLevel])
-
-  const stopAmbientSound = useCallback(() => {
-    cleanup()
-    setIsActive(false)
-    setAudioLevel(0)
-
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = 'paused'
-    }
-  }, [cleanup])
-
-  const updateMicGain = useCallback((value) => {
-    setMicGain(value)
-    if (gainNodeRef.current) {
-      gainNodeRef.current.gain.value = value[0] / 100
-    }
-  }, [])
-
-  const updateOutputVolume = useCallback((value) => {
-    const volume = Array.isArray(value) ? value[0] : value
-    setOutputVolume([volume])
-    if (outputGainRef.current) {
-      outputGainRef.current.gain.value = volume / 100
-    }
-  }, [])
-
-  const toggleEchoCancel = useCallback(() => {
-    setEchoCancel(!echoCancel)
-    if (isActive) {
-      // Restart with new settings
-      stopAmbientSound()
-      setTimeout(startAmbientSound, 100)
-    }
-  }, [echoCancel, isActive, startAmbientSound, stopAmbientSound])
-
-  const toggleNoiseSuppress = useCallback(() => {
-    setNoiseSuppress(!noiseSuppress)
-    if (filterRef.current) {
-      filterRef.current.frequency.value = !noiseSuppress ? 200 : 80
-    }
-    if (isActive && !noiseSuppress) {
-      // Restart for echo cancellation change
-      stopAmbientSound()
-      setTimeout(startAmbientSound, 100)
-    }
-  }, [isActive, noiseSuppress, startAmbientSound, stopAmbientSound])
-
-  const toggleAutoGain = useCallback(() => {
-    setAutoGainControl(!autoGainControl)
-    if (isActive) {
-      stopAmbientSound()
-      setTimeout(startAmbientSound, 100)
-    }
-  }, [autoGainControl, isActive, startAmbientSound, stopAmbientSound])
-
+  });
   useEffect(() => {
-    // Check browser support
-    if (!navigator.mediaDevices || !window.AudioContext) {
-      setIsSupported(false)
-      setError("Your browser doesn't support required audio features. Please use Chrome, Firefox, or Safari.")
-      return
+    const theme = light ? "light" : "dark";
+    document.documentElement.dataset.theme = theme;
+    document.querySelector("meta[name=theme-color]").content = light
+      ? "#f4f6fb"
+      : "#000000";
+    try {
+      localStorage.setItem("theme", theme);
+    } catch {
+      /* Private browsing */
     }
-
-    // Enhanced Media Session API setup
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: 'Ambient Sound Assistant',
-        artist: 'Hearing Aid App',
-        album: 'Accessibility Tools',
-        artwork: [
-          { src: '/placeholder.svg?height=96&width=96', sizes: '96x96', type: 'image/svg+xml' },
-          { src: '/placeholder.svg?height=128&width=128', sizes: '128x128', type: 'image/svg+xml' },
-          { src: '/placeholder.svg?height=256&width=256', sizes: '256x256', type: 'image/svg+xml' }
-        ]
-      })
-
-      // Media session action handlers
-      navigator.mediaSession.setActionHandler('play', () => {
-        if (!isActive) {
-          startAmbientSound()
-        }
-      })
-      
-      navigator.mediaSession.setActionHandler('pause', () => {
-        if (isActive) {
-          stopAmbientSound()
-        }
-      })
-      
-      navigator.mediaSession.setActionHandler('stop', () => {
-        cleanup()
-        setIsActive(false)
-        setAudioLevel(0)
-        if ('mediaSession' in navigator) {
-          navigator.mediaSession.playbackState = 'paused'
-        }
-      })
-      
-      // Volume controls
-      navigator.mediaSession.setActionHandler('seekbackward', () => {
-        const newVolume = Math.max(0, outputVolume[0] - 10)
-        setOutputVolume([newVolume])
-        if (outputGainRef.current) {
-          outputGainRef.current.gain.value = newVolume / 100
-        }
-      })
-      
-      navigator.mediaSession.setActionHandler('seekforward', () => {
-        const newVolume = Math.min(100, outputVolume[0] + 10)
-        setOutputVolume([newVolume])
-        if (outputGainRef.current) {
-          outputGainRef.current.gain.value = newVolume / 100
-        }
-      })
-    }
-
+  }, [light]);
+  useEffect(() => {
+    engine.emit = (state, message) => report({ state, message });
+    const leave = () => engine.stop();
+    window.addEventListener("pagehide", leave);
     return () => {
-      cleanup()
-    }
-  }, [cleanup])
-
-  const themeClasses = useMemo(() => 
-    isDarkMode 
-      ? "min-h-screen bg-black text-white" 
-      : "min-h-screen bg-white text-black"
-  , [isDarkMode])
-
-  const cardClasses = useMemo(() => 
-    isDarkMode 
-      ? "bg-gray-900 border-gray-800 text-white" 
-      : "bg-white border-gray-200 text-black"
-  , [isDarkMode])
-
-  const buttonClasses = useMemo(() => 
-    isDarkMode 
-      ? "bg-white text-black hover:bg-gray-200" 
-      : "bg-black text-white hover:bg-gray-800"
-  , [isDarkMode])
-
-  if (!isSupported) {
-    return (
-      <div className={themeClasses}>
-        <div className="flex items-center justify-center p-4">
-          <Card className={`w-full max-w-md ${cardClasses} border-red-500`}>
-            <CardHeader className="text-center">
-              <AlertCircle className="w-16 h-16 text-red-500 mx-auto mb-4" />
-              <CardTitle className="text-red-500">Browser Not Supported</CardTitle>
-              <CardDescription className="text-red-400">
-                Please use Chrome, Firefox, or Safari for the best experience.
-              </CardDescription>
-            </CardHeader>
-          </Card>
-        </div>
-      </div>
-    )
+      window.removeEventListener("pagehide", leave);
+      engine.emit = () => {};
+      engine.stop();
+    };
+  }, [engine]);
+  function change(key, value) {
+    const next = { ...engine.settings, [key]: value };
+    engine.update(next);
+    save(next);
   }
-
+  const active = state === "on",
+    waiting = state === "waiting",
+    silent = !s.gain || !s.volume;
+  const [devices, list] = useState([]);
+  useEffect(() => {
+    let valid = true;
+    navigator.mediaDevices
+      ?.enumerateDevices?.()
+      .then((all) => {
+        if (valid)
+          list(
+            all.filter(
+              (d) =>
+                d.kind === "audioinput" &&
+                d.deviceId &&
+                d.deviceId !== "default",
+            ),
+          );
+      })
+      .catch(() => {});
+    return () => {
+      valid = false;
+    };
+  }, [active]);
+  const [page, setPage] = useState(currentPage);
+  useEffect(() => {
+    function navigate() {
+      setPage(currentPage());
+      window.scrollTo(0, 0);
+    }
+    window.addEventListener("hashchange", navigate);
+    return () => window.removeEventListener("hashchange", navigate);
+  }, []);
+  const session = engine.session;
+  const latency = (value) =>
+    Number.isFinite(value) ? (value * 1000).toFixed(1) + " ms" : "Unavailable";
+  const Theme = light ? Moon : Sun,
+    Sound = s.muted ? VolumeX : Volume2,
+    Action = active || waiting ? Square : Play;
   return (
-    <div className={themeClasses}>
-      <div className="max-w-2xl mx-auto p-4 space-y-6">
-        
-        {/* Header with Theme Toggle */}
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <Headphones className="w-8 h-8" />
-            <div>
-              <h1 className="text-2xl font-bold">Ambient Sound Assistant</h1>
-              <p className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-                Real-time hearing aid
-              </p>
+    <main>
+      <header>
+        <AudioLines size={27} />
+        <h1>Ambient Sound Assistant</h1>
+        <button
+          className="theme"
+          aria-label={light ? "Dark mode" : "Light mode"}
+          onClick={() => setLight(!light)}
+        >
+          <Theme size={19} />
+        </button>
+      </header>
+      <Navigation page={page} />
+      {page !== "home" && (
+        <>
+          {(active || waiting) && (
+            <div className="monitorBar">
+              <b role="status">
+                {waiting
+                  ? "Connecting…"
+                  : silent || s.muted
+                    ? "Muted · Mic on"
+                    : "Listening"}
+              </b>
+              <button onClick={() => engine.stop()}>
+                <Square size={14} fill="currentColor" />
+                {waiting ? "Cancel" : "Stop Listening"}
+              </button>
+            </div>
+          )}
+          {message && <p role="alert">{message}</p>}
+          <Sections page={page} session={active ? session : null} />
+        </>
+      )}
+      <section hidden={page !== "home"} aria-label="Listening controls">
+        <div className="hero">
+          <div className="art" aria-hidden="true">
+            <svg viewBox="0 -24 660 205" preserveAspectRatio="none">
+              {Array.from({ length: 29 }, (_, i) => (
+                <path
+                  key={i}
+                  d={`M-10 ${80 + i * 0.4} C 120 ${-100 + i * 10}, 150 ${230 - i * 8}, 330 85 S 530 ${-100 + i * 11},670 86`}
+                />
+              ))}
+            </svg>
+            <div className="orb">
+              <Headphones size={44} strokeWidth={1.55} />
             </div>
           </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setIsDarkMode(!isDarkMode)}
-            className={`${isDarkMode ? 'border-gray-700' : 'border-gray-300'}`}
-          >
-            {isDarkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </Button>
-        </div>
-
-        {/* Error Alert */}
-        {error && (
-          <Alert variant="destructive" className="border-red-500">
-            <AlertCircle className="h-4 w-4" />
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
-        )}
-
-        {/* Main Control Panel */}
-        <Card className={cardClasses}>
-          <CardHeader>
-            <CardTitle className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                {isActive ? (
-                  <>
-                    <div className="relative">
-                      <Mic className="w-5 h-5 text-green-500" />
-                      <div className="absolute -top-1 -right-1 w-2 h-2 bg-green-500 rounded-full animate-ping" />
-                    </div>
-                    <span className="text-green-500">ACTIVE</span>
-                  </>
-                ) : (
-                  <>
-                    <MicOff className="w-5 h-5 text-gray-500" />
-                    <span className="text-gray-500">READY</span>
-                  </>
-                )}
-              </div>
-              <Badge variant={isActive ? "default" : "secondary"} className="text-xs">
-                {isActive ? 'LISTENING' : 'STOPPED'}
-              </Badge>
-            </CardTitle>
-          </CardHeader>
-          
-          <CardContent className="space-y-6">
-            
-            {/* Audio Level Display */}
-            {isActive && (
-              <AudioLevelDisplay audioLevel={audioLevel} isDarkMode={isDarkMode} />
-            )}
-
-            {/* Volume Controls */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              
-              {/* Microphone Gain */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-medium flex items-center gap-2">
-                    <Mic className="w-4 h-4" />
-                    Microphone Gain
-                  </span>
-                  <Badge variant="secondary">{micGain[0]}%</Badge>
-                </div>
-                <Slider
-                  value={micGain}
-                  onValueChange={updateMicGain}
-                  max={100}
-                  step={1}
-                  className="w-full"
-                />
-                <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-                  Controls how sensitive the microphone is to outside sounds
-                </p>
-              </div>
-
-              {/* Output Volume */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-medium flex items-center gap-2">
-                    {outputVolume[0] > 0 ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-                    Output Volume
-                  </span>
-                  <Badge variant="secondary">{outputVolume[0]}%</Badge>
-                </div>
-                <Slider
-                  value={outputVolume}
-                  onValueChange={updateOutputVolume}
-                  max={100}
-                  step={1}
-                  className="w-full"
-                />
-                <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-                  Controls the volume of sound played through your headphones
-                </p>
-              </div>
-            </div>
-
-            <Separator className={isDarkMode ? 'bg-gray-800' : 'bg-gray-200'} />
-
-            {/* Audio Processing Controls */}
-            <div className="space-y-4">
-              <h3 className="font-medium flex items-center gap-2">
-                <Filter className="w-4 h-4" />
-                Audio Processing
-              </h3>
-              
-              <div className="grid gap-4">
-                
-                {/* Echo Cancellation */}
-                <div className="flex items-center justify-between p-3 rounded-lg border border-gray-200 dark:border-gray-800">
-                  <div className="flex items-center gap-3">
-                    <Shield className="w-4 h-4 text-blue-500" />
-                    <div>
-                      <span className="font-medium text-sm">Echo Cancellation</span>
-                      <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-                        Prevents feedback and echo from speakers
-                      </p>
-                    </div>
-                  </div>
-                  <Switch
-                    checked={echoCancel}
-                    onCheckedChange={toggleEchoCancel}
-                  />
-                </div>
-
-                {/* Noise Suppression */}
-                <div className="flex items-center justify-between p-3 rounded-lg border border-gray-200 dark:border-gray-800">
-                  <div className="flex items-center gap-3">
-                    <Waves className="w-4 h-4 text-green-500" />
-                    <div>
-                      <span className="font-medium text-sm">Noise Suppression</span>
-                      <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-                        Reduces background noise and hum
-                      </p>
-                    </div>
-                  </div>
-                  <Switch
-                    checked={noiseSuppress}
-                    onCheckedChange={toggleNoiseSuppress}
-                  />
-                </div>
-
-                {/* Auto Gain Control */}
-                <div className="flex items-center justify-between p-3 rounded-lg border border-gray-200 dark:border-gray-800">
-                  <div className="flex items-center gap-3">
-                    <Volume1 className="w-4 h-4 text-purple-500" />
-                    <div>
-                      <span className="font-medium text-sm">Auto Gain Control</span>
-                      <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-                        Automatically adjusts volume levels
-                      </p>
-                    </div>
-                  </div>
-                  <Switch
-                    checked={autoGainControl}
-                    onCheckedChange={toggleAutoGain}
-                  />
-                </div>
-              </div>
-            </div>
-
-            <Separator className={isDarkMode ? 'bg-gray-800' : 'bg-gray-200'} />
-
-            {/* Main Control Button */}
-            <Button
-              onClick={isActive ? stopAmbientSound : startAmbientSound}
-              className={`w-full h-16 text-lg font-semibold ${
-                isActive 
-                  ? 'bg-red-600 hover:bg-red-700 text-white' 
-                  : buttonClasses
-              }`}
+          <div className="status" role="status">
+            {active
+              ? silent || s.muted
+                ? "Muted · Mic on"
+                : "Listening"
+              : waiting
+                ? "Connecting…"
+                : "Ready to listen"}
+          </div>
+          <p>
+            {active
+              ? session?.track?.label || "Microphone active"
+              : "Connect headphones and start at a low volume."}
+          </p>
+          <div className="actions">
+            <button
+              className="start"
+              disabled={state === "cancelled"}
+              onClick={() =>
+                active || waiting ? engine.stop() : engine.start()
+              }
             >
-              {isActive ? (
-                <>
-                  <Pause className="w-6 h-6 mr-3" />
-                  Stop Listening
-                </>
-              ) : (
-                <>
-                  <Play className="w-6 h-6 mr-3" />
-                  Start Listening
-                </>
-              )}
-            </Button>
-          </CardContent>
-        </Card>
-
-        {/* Instructions Card */}
-        <Card className={cardClasses}>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Info className="w-5 h-5" />
-              How to Use
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid gap-4">
-              {[
-                {
-                  step: "1",
-                  title: "Connect Headphones",
-                  description: "Plug in your headphones or connect Bluetooth earbuds to your device."
-                },
-                {
-                  step: "2", 
-                  title: "Allow Microphone Access",
-                  description: "Click 'Start Listening' and allow microphone access when prompted by your browser."
-                },
-                {
-                  step: "3",
-                  title: "Adjust Microphone Gain",
-                  description: "Use the Microphone Gain slider to control how sensitive the app is to outside sounds."
-                },
-                {
-                  step: "4",
-                  title: "Set Output Volume", 
-                  description: "Adjust Output Volume to a comfortable level. Start low and increase gradually."
-                },
-                {
-                  step: "5",
-                  title: "Configure Audio Processing",
-                  description: "Enable Echo Cancellation to prevent feedback. Use Noise Suppression to reduce background noise."
-                },
-                {
-                  step: "6",
-                  title: "Use Device Controls",
-                  description: "Control playback using your phone's volume buttons, notification panel, or lock screen controls."
-                }
-              ].map((item, index) => (
-                <div key={index} className="flex gap-4">
-                  <div className={`w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0 text-sm font-bold ${
-                    isDarkMode ? 'bg-white text-black' : 'bg-black text-white'
-                  }`}>
-                    {item.step}
-                  </div>
-                  <div>
-                    <h4 className="font-medium text-sm">{item.title}</h4>
-                    <p className={`text-xs mt-1 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-                      {item.description}
-                    </p>
-                  </div>
-                </div>
+              <Action size={18} fill="currentColor" />
+              {active
+                ? "Stop Listening"
+                : waiting
+                  ? "Cancel"
+                  : "Start Listening"}
+            </button>
+            <button
+              className="mute"
+              title={s.muted ? "Unmute" : "Mute"}
+              aria-label={s.muted ? "Unmute" : "Mute"}
+              aria-pressed={s.muted}
+              onClick={() => change("muted", !s.muted)}
+            >
+              <Sound size={21} />
+            </button>
+          </div>
+          {message && <p role="alert">{message}</p>}
+        </div>
+        <div className="sliders">
+          {sliders.map(([key, Icon, title]) => (
+            <label key={key}>
+              <strong>
+                <Icon size={19} />
+                {title}
+                <span>{s[key]}%</span>
+              </strong>
+              <input
+                type="range"
+                aria-label={title}
+                aria-valuetext={s[key] + "%"}
+                value={s[key]}
+                style={{ "--fill": s[key] + "%" }}
+                onChange={(e) => change(key, +e.target.value)}
+              />
+            </label>
+          ))}
+        </div>
+        <details>
+          <summary>
+            <SlidersHorizontal size={19} />
+            Audio settings
+            <ChevronDown size={19} />
+          </summary>
+          <label className="device">
+            Microphone
+            <select
+              value={s.input}
+              disabled={waiting}
+              onChange={(e) => {
+                engine.stop("Microphone changed. Start listening again.");
+                change("input", e.target.value);
+              }}
+            >
+              <option value="">System default</option>
+              {devices.map((d, i) => (
+                <option key={d.deviceId} value={d.deviceId}>
+                  {d.label || "Microphone " + (i + 1)}
+                </option>
               ))}
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* Technical Info */}
-        <Card className={cardClasses}>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Zap className="w-5 h-5" />
-              Technical Features
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="grid gap-3 text-sm">
-              <div className="flex justify-between">
-                <span className={isDarkMode ? 'text-gray-400' : 'text-gray-600'}>Audio Latency:</span>
-                <span className="font-medium">~10-20ms (Ultra Low)</span>
+            </select>
+          </label>
+          <small>
+            For less delay, try wired headphones with the laptop mic and effects
+            off. Speakers can feed sound back into the mic. If you hear a
+            repeating echo, stop listening and connect headphones.
+          </small>
+          {options.map(([key, Icon, title, description]) => (
+            <label className="option" key={key}>
+              <Icon size={18} />
+              <div>
+                {title}
+                <small>
+                  {supported[key]
+                    ? description
+                    : "Unavailable in this browser."}
+                </small>
               </div>
-              <div className="flex justify-between">
-                <span className={isDarkMode ? 'text-gray-400' : 'text-gray-600'}>Sample Rate:</span>
-                <span className="font-medium">44.1 kHz</span>
-              </div>
-              <div className="flex justify-between">
-                <span className={isDarkMode ? 'text-gray-400' : 'text-gray-600'}>Audio Quality:</span>
-                <span className="font-medium">16-bit PCM</span>
-              </div>
-              <div className="flex justify-between">
-                <span className={isDarkMode ? 'text-gray-400' : 'text-gray-600'}>Processing:</span>
-                <span className="font-medium">Real-time DSP</span>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* Safety Warning */}
-        <Alert className={`border-amber-500 ${isDarkMode ? 'bg-amber-900/20' : 'bg-amber-50'}`}>
-          <AlertCircle className="h-4 w-4 text-amber-500" />
-          <AlertDescription className={`text-sm ${isDarkMode ? 'text-amber-200' : 'text-amber-800'}`}>
-            <strong>Hearing Safety:</strong> Always start with low volume levels and increase gradually. 
-            Take regular breaks to protect your hearing. Be aware of your surroundings when using this app.
-          </AlertDescription>
-        </Alert>
-      </div>
-    </div>
-  )
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={title}
+                checked={s[key]}
+                disabled={!supported[key]}
+                onChange={(e) => change(key, e.target.checked)}
+              />
+            </label>
+          ))}
+          {active && (
+            <small>
+              Browser estimates · Capture{" "}
+              {latency(session?.track?.getSettings?.().latency)} · Base{" "}
+              {latency(session?.context.baseLatency)} · Output{" "}
+              {latency(session?.context.outputLatency)}. Actual round-trip delay
+              is unmeasured.
+            </small>
+          )}
+        </details>
+      </section>
+      <footer>
+        © {new Date().getFullYear()} Arpan Dutta. All rights reserved.
+      </footer>
+      <PortfolioBadge />
+    </main>
+  );
 }
-
-export default App
